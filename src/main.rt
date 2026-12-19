@@ -1,0 +1,375 @@
+//! Termforge-Rattle — a pure-Rattle terminal 3D engine demo.
+//!
+//! A compact software rasterizer, z-buffer, perspective camera, flat lighting,
+//! half-block terminal cell encoder and fixed-timestep loop, written in
+//! Rattle's Rust dialect. Inspired by Termforge (the Rust engine behind
+//! Termagotchi and Termpire).
+//!
+//! Run:
+//!   rattle-run src/main.rt
+//!   rattle-run --proved --release src/main.rt
+
+#![dialect(Rust)]
+
+use std::io::{self, Write};
+use std::thread;
+use std::time::Duration;
+
+const COLS: usize = 100;
+const SCENE_ROWS: usize = 22;
+const PIX_W: usize = COLS;
+const PIX_H: usize = SCENE_ROWS * 2;
+const TOTAL_ROWS: usize = SCENE_ROWS + 2;
+const FRAMES: usize = 120;
+const FPS: u32 = 30;
+
+#[derive(Clone, Copy, Debug)]
+struct V3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Face {
+    a: usize,
+    b: usize,
+    c: usize,
+    r: u8,
+    g: u8,
+    bcol: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Vertex2 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+fn v3(x: f64, y: f64, z: f64) -> V3 {
+    V3 { x, y, z }
+}
+
+fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn rotate_y(v: V3, angle: f64) -> V3 {
+    let s = angle.sin();
+    let c = angle.cos();
+    v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+}
+
+fn rotate_x(v: V3, angle: f64) -> V3 {
+    let s = angle.sin();
+    let c = angle.cos();
+    v3(v.x, v.y * c - v.z * s, v.y * s + v.z * c)
+}
+
+fn cross(a: V3, b: V3) -> V3 {
+    v3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+fn sub(a: V3, b: V3) -> V3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn dot(a: V3, b: V3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn normalize(v: V3) -> V3 {
+    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    if len < 1e-9 {
+        v3(0.0, 0.0, 1.0)
+    } else {
+        v3(v.x / len, v.y / len, v.z / len)
+    }
+}
+
+fn rgb_fade(r: u8, g: u8, b: u8, factor: f64) -> (u8, u8, u8) {
+    let f = clamp(factor, 0.0, 1.0);
+    (
+        (r as f64 * f) as u8,
+        (g as f64 * f) as u8,
+        (b as f64 * f) as u8,
+    )
+}
+
+/// Quantize RGB to the xterm 6×6×6 colour cube (indices 16..232).
+fn xterm(r: u8, g: u8, b: u8) -> u8 {
+    let rq = (r as u32 * 5 + 127) / 255;
+    let gq = (g as u32 * 5 + 127) / 255;
+    let bq = (b as u32 * 5 + 127) / 255;
+    (16 + 36 * rq + 6 * gq + bq) as u8
+}
+
+fn mesh() -> (Vec<V3>, Vec<Face>) {
+    // A faceted crown crystal: an elongated octahedron with alternating faces.
+    let vertices = vec![
+        v3(0.0, 1.35, 0.0),
+        v3(0.86, 0.0, 0.0),
+        v3(0.0, 0.0, 0.86),
+        v3(-0.86, 0.0, 0.0),
+        v3(0.0, 0.0, -0.86),
+        v3(0.0, -1.35, 0.0),
+    ];
+    let gold = (255, 216, 107);
+    let pink = (255, 158, 196);
+    let lavender = (184, 167, 255);
+    let teal = (110, 210, 192);
+    let palette = [gold, pink, lavender, teal];
+    let mut faces = Vec::new();
+    let top = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]];
+    let bottom = [[5, 2, 1], [5, 3, 2], [5, 4, 3], [5, 1, 4]];
+    for (i, tri) in top.iter().enumerate() {
+        let c = palette[i % palette.len()];
+        faces.push(Face {
+            a: tri[0],
+            b: tri[1],
+            c: tri[2],
+            r: c.0,
+            g: c.1,
+            bcol: c.2,
+        });
+    }
+    for (i, tri) in bottom.iter().enumerate() {
+        let c = palette[(i + 2) % palette.len()];
+        faces.push(Face {
+            a: tri[0],
+            b: tri[1],
+            c: tri[2],
+            r: c.0,
+            g: c.1,
+            bcol: c.2,
+        });
+    }
+    (vertices, faces)
+}
+
+fn background() -> Vec<u8> {
+    let mut bg = vec![0u8; PIX_W * PIX_H];
+    let cx = PIX_W as f64 * 0.5;
+    let cy = PIX_H as f64 * 0.48;
+    for y in 0..PIX_H {
+        let ty = y as f64 / (PIX_H - 1) as f64;
+        for x in 0..PIX_W {
+            let dx = (x as f64 - cx) / (PIX_W as f64 * 0.42);
+            let dy = (y as f64 - cy) / (PIX_H as f64 * 0.55);
+            let glow = clamp(1.0 - (dx * dx + dy * dy), 0.0, 1.0);
+            let r = 18.0 + 34.0 * ty + 78.0 * glow * glow;
+            let g = 12.0 + 20.0 * ty + 42.0 * glow * glow;
+            let b = 42.0 + 54.0 * ty + 112.0 * glow * glow;
+            bg[y * PIX_W + x] = xterm(r as u8, g as u8, b as u8);
+        }
+    }
+    bg
+}
+
+fn plot(fb: &mut Vec<u8>, x: i32, y: i32, color: u8) {
+    if x < 0 || y < 0 || x >= PIX_W as i32 || y >= PIX_H as i32 {
+        return;
+    }
+    fb[y as usize * PIX_W + x as usize] = color;
+}
+
+fn sparkle(fb: &mut Vec<u8>, cx: i32, cy: i32, size: i32, color: u8) {
+    for d in -size..=size {
+        plot(fb, cx + d, cy, color);
+        plot(fb, cx, cy + d, color);
+    }
+}
+
+fn edge(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn draw_triangle(
+    fb: &mut Vec<u8>,
+    zb: &mut Vec<f64>,
+    p0: Vertex2,
+    p1: Vertex2,
+    p2: Vertex2,
+    color: u8,
+) {
+    let min_x = clamp(p0.x.min(p1.x).min(p2.x).floor(), 0.0, (PIX_W - 1) as f64) as i32;
+    let max_x = clamp(p0.x.max(p1.x).max(p2.x).ceil(), 0.0, (PIX_W - 1) as f64) as i32;
+    let min_y = clamp(p0.y.min(p1.y).min(p2.y).floor(), 0.0, (PIX_H - 1) as f64) as i32;
+    let max_y = clamp(p0.y.max(p1.y).max(p2.y).ceil(), 0.0, (PIX_H - 1) as f64) as i32;
+    let area = edge(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y);
+    if area.abs() < 1e-7 {
+        return;
+    }
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let w0 = edge(p1.x, p1.y, p2.x, p2.y, px, py) / area;
+            let w1 = edge(p2.x, p2.y, p0.x, p0.y, px, py) / area;
+            let w2 = edge(p0.x, p0.y, p1.x, p1.y, px, py) / area;
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let z = w0 * p0.z + w1 * p1.z + w2 * p2.z;
+                let idx = y as usize * PIX_W + x as usize;
+                if z < zb[idx] {
+                    zb[idx] = z;
+                    fb[idx] = color;
+                }
+            }
+        }
+    }
+}
+
+fn project(v: V3, focal: f64, distance: f64) -> Vertex2 {
+    let z = v.z + distance;
+    Vertex2 {
+        x: COLS as f64 * 0.5 + v.x * focal / z,
+        y: PIX_H as f64 * 0.5 - v.y * focal / z,
+        z,
+    }
+}
+
+fn render_frame(t: f64, frame: usize, bg: &[u8], verts: &[V3], faces: &[Face]) -> Vec<u8> {
+    let mut fb = bg.to_vec();
+    // Twinkling procedural stars (deterministic pattern).
+    for i in 0..28 {
+        let sx = (i * 37 + 11) % PIX_W;
+        let sy = (i * 13 + 5) % PIX_H;
+        let tw = ((t * 2.4 + i as f64 * 1.7).sin() * 0.5 + 0.5) as f64;
+        let color = if tw > 0.72 { 230 } else { 60 };
+        plot(&mut fb, sx as i32, sy as i32, color);
+    }
+
+    let yaw = t * 1.35 + 0.35;
+    let tilt = -0.16 + (t * 0.55).sin() * 0.08;
+    let mut rotated = Vec::new();
+    for v in verts {
+        rotated.push(rotate_x(rotate_y(*v, yaw), tilt));
+    }
+    let focal = 56.0;
+    let distance = 4.25;
+    let mut zb = vec![1.0e9_f64; PIX_W * PIX_H];
+    let light = normalize(v3(-0.45, 0.72, -0.52));
+    for f in faces {
+        let a = rotated[f.a];
+        let b = rotated[f.b];
+        let c = rotated[f.c];
+        let normal = normalize(cross(sub(b, a), sub(c, a)));
+        let lit = 0.42 + 0.58 * dot(normal, light).abs();
+        let (r, g, bl) = rgb_fade(f.r, f.g, f.bcol, lit);
+        let color = xterm(r, g, bl);
+        let p0 = project(a, focal, distance);
+        let p1 = project(b, focal, distance);
+        let p2 = project(c, focal, distance);
+        draw_triangle(&mut fb, &mut zb, p0, p1, p2, color);
+    }
+
+    // Orbiting pastel glints around the crystal.
+    let cx = COLS as f64 * 0.5;
+    let cy = PIX_H as f64 * 0.5;
+    let orbit = [(0.0, 220, 1), (2.1, 212, 2), (4.2, 81, 1)];
+    for (phase, color, size) in orbit {
+        let a = t * 1.8 + phase;
+        let ox = cx + a.cos() * 34.0;
+        let oy = cy + (a * 1.7).sin() * 12.0;
+        sparkle(&mut fb, ox.round() as i32, oy.round() as i32, size, color);
+    }
+    // A deliberate single-frame glint sweep across the crystal.
+    let sweep = (frame % 40) as f64 / 40.0;
+    if sweep < 0.28 {
+        let gx = (cx - 18.0 + sweep * 180.0).round() as i32;
+        for dy in -3..=3 {
+            plot(&mut fb, gx, (cy as i32) + dy, 231);
+        }
+    }
+    fb
+}
+
+fn scene_string(fb: &[u8], fg_codes: &[String], bg_codes: &[String]) -> String {
+    let mut out = String::new();
+    for row in 0..SCENE_ROWS {
+        let cursor = row + 2;
+        out.push_str(&format!("\x1b[{cursor};1H"));
+        let mut prev_fg: i32 = -1;
+        let mut prev_bg: i32 = -1;
+        for x in 0..COLS {
+            let top = fb[(row * 2) * PIX_W + x] as i32;
+            let bottom = fb[(row * 2 + 1) * PIX_W + x] as i32;
+            if top != prev_fg {
+                out.push_str(&fg_codes[top as usize]);
+                prev_fg = top;
+            }
+            if bottom != prev_bg {
+                out.push_str(&bg_codes[bottom as usize]);
+                prev_bg = bottom;
+            }
+            out.push('▀');
+        }
+    }
+    out
+}
+
+fn header(frame: usize) -> String {
+    let left = " ✦ TERMFORGE · RATTLE DEMO";
+    let right = format!("pure Rattle · software raster · frame {}/{} ", frame + 1, FRAMES);
+    let used = left.chars().count() + right.chars().count();
+    let gap = if COLS > used { COLS - used } else { 0 };
+    format!(
+        "\x1b[1;1H\x1b[0m\x1b[1m\x1b[48;5;54m\x1b[38;5;230m{}{}{}\x1b[0m",
+        left,
+        " ".repeat(gap),
+        right
+    )
+}
+
+fn footer() -> String {
+    let text = " 100×44 pixels · 2×2 half-block cells · 256-colour ANSI · CPU z-buffer · 30 fps ";
+    let used = text.chars().count();
+    let gap = if COLS > used { COLS - used } else { 0 };
+    format!(
+        "\x1b[{};1H\x1b[0m\x1b[48;5;236m\x1b[38;5;250m{}{}\x1b[0m",
+        TOTAL_ROWS,
+        text,
+        " ".repeat(gap)
+    )
+}
+
+fn main() -> io::Result<()> {
+    let mut out = io::stdout();
+    let bg = background();
+    let (verts, faces) = mesh();
+    let mut fg_codes = Vec::new();
+    let mut bg_codes = Vec::new();
+    for i in 0..256 {
+        fg_codes.push(format!("\x1b[38;5;{i}m"));
+        bg_codes.push(format!("\x1b[48;5;{i}m"));
+    }
+
+    out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J")?;
+    let frame_delay = Duration::from_millis(1000 / FPS as u64);
+    for frame in 0..FRAMES {
+        let t = frame as f64 / FPS as f64;
+        let fb = render_frame(t, frame, &bg, &verts, &faces);
+        let mut screen = String::new();
+        screen.push_str("\x1b[H");
+        screen.push_str(&header(frame));
+        screen.push_str(&scene_string(&fb, &fg_codes, &bg_codes));
+        screen.push_str(&footer());
+        out.write_all(screen.as_bytes())?;
+        out.flush()?;
+        thread::sleep(frame_delay);
+    }
+    out.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l")?;
+    out.flush()?;
+    Ok(())
+}
